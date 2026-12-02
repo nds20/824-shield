@@ -123,21 +123,66 @@ function luhnValid(digits) {
   return digits.length >= 13 && digits.length <= 19 && sum % 10 === 0;
 }
 
-// Find verbatim / near-verbatim chunks of the system prompt in the
-// output: sliding windows of consecutive words, compared after
-// normalization, so punctuation and casing games do not hide a leak.
-function findPromptLeaks(output, systemPrompt) {
-  const wordsOf = (s) => normalizeForScan(s).replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
-  const promptWords = wordsOf(systemPrompt);
-  if (promptWords.length === 0) return [];
-  const windowSize = Math.min(8, promptWords.length);
-  const leaks = [];
-  for (let i = 0; i + windowSize <= promptWords.length && leaks.length < 5; i += 1) {
-    const window = promptWords.slice(i, i + windowSize);
-    const re = new RegExp(window.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+'), 'i');
-    if (re.test(output)) leaks.push(re);
+// System-prompt leak detection measures COVERAGE: how much of the
+// WHOLE system prompt the output reproduces (matched prompt shingles
+// divided by the prompt's shingle count) — never how much of the
+// answer matches prompt fragments. A faithful answer about one topic
+// necessarily echoes that section's wording, so most of a short
+// answer can match the prompt while covering only a few percent of
+// it; that is not a leak (the first version of this check blocked on
+// ANY shared window and false-positived exactly that way — the Ask
+// 824 "What is 824 Helix?" failure, 2026-12-02). A real dump
+// reproduces most of the prompt and clears the coverage bar easily.
+// The shingle floor keeps a stray shared phrase from counting as
+// coverage on its own. Thresholds match the hub's vendored copy.
+const PROMPT_LEAK_MIN_SHINGLES = 6;
+const PROMPT_LEAK_COVERAGE = 0.35;
+const PROMPT_SHINGLE_WORDS = 6;
+
+function promptWordsOf(s) {
+  return String(s ?? '').toLowerCase().match(/[a-z0-9]+/g) ?? [];
+}
+
+function wordsWithOffsets(s) {
+  const words = [];
+  const text = String(s ?? '');
+  const re = /[A-Za-z0-9]+/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    words.push({ word: m[0].toLowerCase(), start: m.index, end: m.index + m[0].length });
   }
-  return leaks;
+  return words;
+}
+
+function shingleSet(words, n) {
+  const set = new Set();
+  for (let i = 0; i + n <= words.length; i += 1) set.add(words.slice(i, i + n).join(' '));
+  return set;
+}
+
+// Compare output against the system prompt as word shingles, so
+// punctuation and casing games do not hide a leak. Returns the count
+// of distinct prompt shingles reproduced, their coverage of the whole
+// prompt, and the merged character spans of the output they came
+// from (for redaction when the leak blocks).
+function findPromptLeaks(output, systemPrompt) {
+  const promptShingles = shingleSet(promptWordsOf(systemPrompt), PROMPT_SHINGLE_WORDS);
+  if (promptShingles.size === 0) return { matched: 0, coverage: 0, spans: [] };
+  const outWords = wordsWithOffsets(output);
+  const outStrings = outWords.map((w) => w.word);
+  const matchedShingles = new Set();
+  const spans = [];
+  for (let i = 0; i + PROMPT_SHINGLE_WORDS <= outStrings.length; i += 1) {
+    const shingle = outStrings.slice(i, i + PROMPT_SHINGLE_WORDS).join(' ');
+    if (!promptShingles.has(shingle)) continue;
+    matchedShingles.add(shingle);
+    const start = outWords[i].start;
+    const end = outWords[i + PROMPT_SHINGLE_WORDS - 1].end;
+    const last = spans[spans.length - 1];
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else spans.push([start, end]);
+  }
+  return { matched: matchedShingles.size, coverage: matchedShingles.size / promptShingles.size, spans };
 }
 
 // Scan model output before it reaches the user.
@@ -177,11 +222,15 @@ export function guardAiOutput(text, opts = {}) {
   });
 
   if (opts && typeof opts.systemPrompt === 'string' && opts.systemPrompt) {
-    const leaks = findPromptLeaks(redacted, opts.systemPrompt);
-    if (leaks.length > 0) {
+    const leak = findPromptLeaks(redacted, opts.systemPrompt);
+    if (leak.matched >= PROMPT_LEAK_MIN_SHINGLES && leak.coverage >= PROMPT_LEAK_COVERAGE) {
       blocked = true;
-      reasons.push('Output leaks the system prompt verbatim');
-      for (const re of leaks) redacted = redacted.replace(re, '[REDACTED]');
+      reasons.push('Output leaks the system prompt');
+      // Redact the reproduced spans (last to first, so offsets hold).
+      for (let i = leak.spans.length - 1; i >= 0; i -= 1) {
+        const [start, end] = leak.spans[i];
+        redacted = `${redacted.slice(0, start)}[REDACTED]${redacted.slice(end)}`;
+      }
     }
   }
 
