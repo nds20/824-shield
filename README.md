@@ -86,6 +86,30 @@ Account-level hardening checklists for both clouds live in
 
 All thresholds are constructor options on `new Shield({...})`.
 
+## AI feature protection
+
+If your app *has* an AI feature — a chatbot, an agent, a RAG
+assistant — the guards above protect the app around the model.
+`src/ai.js` protects the model itself, in four parts:
+
+- **`guardAiInput(text)`** — scores a prompt before it reaches the
+  model: instruction overrides, system-prompt extraction, DAN /
+  developer-mode jailbreaks, delimiter smuggling, and decode-and-follow
+  encoded payloads. Same contract as the other scanners: weights add
+  up, ≥ 60 blocks.
+- **`guardAiOutput(text, { systemPrompt })`** — scans what the model
+  says before the user sees it. API keys, bearer tokens, and
+  key/value credentials are redacted and block the response; SSNs and
+  Luhn-valid card numbers are redacted; a verbatim echo of your system
+  prompt blocks. Email addresses are not treated as PII.
+- **`guardToolCall(name, args, allowlist)`** — deny-by-default for
+  agent tool calls: a tool runs only if it is named on the allowlist,
+  and even then not with shell metacharacters or path traversal in its
+  arguments.
+- **`createAiBudget({ limit, windowMs })`** — a per-user fixed-window
+  cap on AI calls, so one account cannot flood the feature or run up
+  the model bill.
+
 ## Honest limits
 
 824 Shield is **defense in depth, not a force field**:
@@ -115,7 +139,7 @@ depend on — is laid out in
 ## Layout
 
 ```
-src/         injection.js · exploits.js · headers.js · siem.js · botScore.js · rateLimiter.js · guard.js
+src/         injection.js · exploits.js · ai.js · headers.js · siem.js · botScore.js · rateLimiter.js · guard.js
 docs/        PROTECTING-NATIONS.md — the critical-infrastructure blueprint
              CLOUD-HARDENING.md — AWS + Azure account checklists
              DEPLOYING.md — the every-platform matrix
